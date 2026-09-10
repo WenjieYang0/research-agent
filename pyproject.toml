@@ -20,6 +20,7 @@ dependencies = [
     "trafilatura>=2.0",
     "typer>=0.16",
     "uvicorn[standard]>=0.35",
+    "pgvector>=0.4,<0.5",
 ]
 
 [dependency-groups]

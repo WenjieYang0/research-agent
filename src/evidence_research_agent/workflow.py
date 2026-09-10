@@ -31,6 +31,7 @@ from .conversation_context import estimate_tokens, load_conversation_context
 from .evidence import (
     chunk_document,
     rank_chunks,
+    render_chunk_for_retrieval,
     render_untrusted_source_data,
     safe_tool_excerpt,
 )
@@ -162,6 +163,7 @@ class ResearchWorkflow:
             rerank_candidates=settings.rerank_candidates,
             enabled=settings.hybrid_retrieval_enabled,
             model_cache_dir=str(settings.embedding_cache_dir),
+            embedding_store=self._repository,
         )
         self._search = search_provider
         self._fetcher = fetcher or DocumentFetcher(
@@ -1491,7 +1493,10 @@ class ResearchWorkflow:
             for query in queries:
                 ranked_result = await self._retriever.rank(
                     query,
-                    [chunk.content for chunk in passage_chunks],
+                    [
+                        render_chunk_for_retrieval(chunk.content, chunk.heading_path)
+                        for chunk in passage_chunks
+                    ],
                     self._settings.max_evidence_per_query,
                 )
                 ranked = [

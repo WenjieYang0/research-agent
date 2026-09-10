@@ -7,6 +7,7 @@ import warnings
 from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Protocol
 
 import numpy as np
 
@@ -26,6 +27,29 @@ class RetrievalResult:
     dense_used: bool
     reranker_used: bool
     degraded_reason: str | None = None
+    persistence_used: bool = False
+    persistence_degraded_reason: str | None = None
+
+
+class DocumentEmbeddingStore(Protocol):
+    async def load_document_embeddings(
+        self,
+        text_hashes: list[str],
+        *,
+        model_name: str,
+        input_version: str,
+    ) -> dict[str, list[float]]: ...
+
+    async def save_document_embeddings(
+        self,
+        embeddings: dict[str, list[float]],
+        *,
+        model_name: str,
+        input_version: str,
+    ) -> None: ...
+
+
+PERSISTED_EMBEDDING_INPUT_VERSION = "retrieval-text-v1"
 
 
 _embedding_model_lock = threading.Lock()
@@ -79,6 +103,7 @@ class HybridRetriever:
         enabled: bool = True,
         cache_size: int = 4096,
         model_cache_dir: str | None = None,
+        embedding_store: DocumentEmbeddingStore | None = None,
     ) -> None:
         self.embedding_model = embedding_model
         self.reranker_model = reranker_model
@@ -87,6 +112,7 @@ class HybridRetriever:
         self.enabled = enabled
         self._cache_size = cache_size
         self.model_cache_dir = model_cache_dir
+        self.embedding_store = embedding_store
         self._vector_cache: OrderedDict[str, np.ndarray] = OrderedDict()
         self._cache_lock = threading.Lock()
 
@@ -96,6 +122,8 @@ class HybridRetriever:
             return RetrievalResult(tuple(lexical), False, False)
         try:
             async with asyncio.timeout(self.timeout_seconds):
+                if self.embedding_store is not None:
+                    return await self._rank_neural_persistent(query, texts, limit)
                 return await asyncio.to_thread(self._rank_neural, query, texts, limit)
         except Exception as exc:
             return RetrievalResult(
@@ -106,7 +134,7 @@ class HybridRetriever:
             )
 
     async def warmup(self) -> None:
-        """Warm the local models before the first production ranking request."""
+        """Explicit setup/evaluation path; production ranking remains timeout-bounded."""
         await asyncio.to_thread(self._warmup_sync)
 
     async def pair_similarities(
@@ -116,6 +144,8 @@ class HybridRetriever:
             return [None] * len(pairs)
         try:
             async with asyncio.timeout(self.timeout_seconds):
+                if self.embedding_store is not None:
+                    return await self._pair_similarities_persistent(pairs)
                 return await asyncio.to_thread(self._pair_similarities_sync, pairs)
         except Exception:
             return [None] * len(pairs)
@@ -144,12 +174,49 @@ class HybridRetriever:
     def _rank_neural(self, query: str, texts: list[str], limit: int) -> RetrievalResult:
         if not texts:
             return RetrievalResult((), False, False)
-        lexical = rank_chunks(query, texts, len(texts))
-        lexical_rank = {ordinal: rank for rank, (ordinal, _text, _score) in enumerate(lexical)}
-
         dense_vectors = self._embed([query, *texts])
         query_vector = dense_vectors[0]
         document_vectors = dense_vectors[1:]
+        return self._rank_with_vectors(query, texts, limit, query_vector, document_vectors)
+
+    async def _rank_neural_persistent(
+        self,
+        query: str,
+        texts: list[str],
+        limit: int,
+    ) -> RetrievalResult:
+        query_vector = (await asyncio.to_thread(self._embed, [query]))[0]
+        document_vectors, persistence_error = await self._embed_persisted_documents(
+            texts,
+            expected_dimensions=len(query_vector),
+        )
+        result = await asyncio.to_thread(
+            self._rank_with_vectors,
+            query,
+            texts,
+            limit,
+            query_vector,
+            document_vectors,
+        )
+        return RetrievalResult(
+            items=result.items,
+            dense_used=result.dense_used,
+            reranker_used=result.reranker_used,
+            degraded_reason=result.degraded_reason,
+            persistence_used=persistence_error is None,
+            persistence_degraded_reason=persistence_error,
+        )
+
+    def _rank_with_vectors(
+        self,
+        query: str,
+        texts: list[str],
+        limit: int,
+        query_vector: np.ndarray,
+        document_vectors: np.ndarray,
+    ) -> RetrievalResult:
+        lexical = rank_chunks(query, texts, len(texts))
+        lexical_rank = {ordinal: rank for rank, (ordinal, _text, _score) in enumerate(lexical)}
         dense_scores = document_vectors @ query_vector
         dense_order = np.argsort(-dense_scores).tolist()
         dense_rank = {ordinal: rank for rank, ordinal in enumerate(dense_order)}
@@ -191,6 +258,92 @@ class HybridRetriever:
             True,
             reranker_used,
         )
+
+    async def _pair_similarities_persistent(
+        self,
+        pairs: list[tuple[str, str]],
+    ) -> list[float]:
+        queries = await asyncio.to_thread(self._embed, [query for query, _text in pairs])
+        documents, _error = await self._embed_persisted_documents(
+            [text for _query, text in pairs],
+            expected_dimensions=queries.shape[1],
+        )
+        return [
+            float(queries[index] @ documents[index])
+            for index in range(len(pairs))
+        ]
+
+    async def _embed_persisted_documents(
+        self,
+        texts: list[str],
+        *,
+        expected_dimensions: int,
+    ) -> tuple[np.ndarray, str | None]:
+        assert self.embedding_store is not None
+        keys = [hashlib.sha256(text.encode("utf-8")).hexdigest() for text in texts]
+        vectors: list[np.ndarray | None] = [None] * len(texts)
+        missing_positions: list[int] = []
+        persistence_error: str | None = None
+
+        with self._cache_lock:
+            for position, key in enumerate(keys):
+                cached = self._vector_cache.get(key)
+                if cached is not None and len(cached) == expected_dimensions:
+                    self._vector_cache.move_to_end(key)
+                    vectors[position] = cached
+                else:
+                    missing_positions.append(position)
+
+        if missing_positions:
+            missing_keys = [keys[position] for position in missing_positions]
+            try:
+                stored = await self.embedding_store.load_document_embeddings(
+                    missing_keys,
+                    model_name=self.embedding_model,
+                    input_version=PERSISTED_EMBEDDING_INPUT_VERSION,
+                )
+            except Exception as exc:
+                stored = {}
+                persistence_error = f"{type(exc).__name__}: {exc}"[:500]
+            still_missing: list[int] = []
+            for position in missing_positions:
+                vector = np.asarray(stored.get(keys[position], []), dtype=np.float32)
+                if vector.ndim == 1 and len(vector) == expected_dimensions:
+                    vectors[position] = vector
+                else:
+                    still_missing.append(position)
+
+            if still_missing:
+                generated = await asyncio.to_thread(
+                    self._embed,
+                    [texts[position] for position in still_missing],
+                )
+                to_store: dict[str, list[float]] = {}
+                for generated_index, position in enumerate(still_missing):
+                    vector = generated[generated_index]
+                    vectors[position] = vector
+                    to_store[keys[position]] = vector.tolist()
+                if persistence_error is None:
+                    try:
+                        await self.embedding_store.save_document_embeddings(
+                            to_store,
+                            model_name=self.embedding_model,
+                            input_version=PERSISTED_EMBEDDING_INPUT_VERSION,
+                        )
+                    except Exception as exc:
+                        persistence_error = f"{type(exc).__name__}: {exc}"[:500]
+
+            with self._cache_lock:
+                for position in missing_positions:
+                    vector = vectors[position]
+                    if vector is None:
+                        continue
+                    self._vector_cache[keys[position]] = vector
+                    self._vector_cache.move_to_end(keys[position])
+                while len(self._vector_cache) > self._cache_size:
+                    self._vector_cache.popitem(last=False)
+
+        return np.stack([vector for vector in vectors if vector is not None]), persistence_error
 
     def _embed(self, texts: list[str]) -> np.ndarray:
         vectors: list[np.ndarray | None] = [None] * len(texts)

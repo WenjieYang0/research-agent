@@ -4,10 +4,11 @@ import re
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-import pymupdf
 import trafilatura
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
+from .html_extraction import extract_html_structure
+from .pdf_extraction import extract_pdf_structure
 from .schemas import FetchedDocument
 
 
@@ -78,16 +79,6 @@ def document_from_extracted_text(
     )
 
 
-def _extract_pdf(content: bytes) -> str:
-    with pymupdf.open(stream=content, filetype="pdf") as document:
-        pages = []
-        for number, page in enumerate(document, start=1):
-            text = page.get_text("text", sort=True).strip()
-            if text:
-                pages.append(f"[Page {number}]\n{text}")
-        return "\n\n".join(pages)
-
-
 def _looks_like_pdf(content: bytes) -> bool:
     return content.lstrip()[:5] == b"%PDF-"
 
@@ -136,36 +127,48 @@ class DocumentFetcher:
                 or final_url.lower().endswith(".pdf")
                 or _looks_like_pdf(content)
             ):
-                text = _extract_pdf(content)
-                title = _clean_title(title_hint, final_url.rsplit("/", 1)[-1])
+                extraction = extract_pdf_structure(content)
+                text = extraction.text
+                title = _clean_title(
+                    title_hint or extraction.title or "",
+                    final_url.rsplit("/", 1)[-1],
+                )
                 content_type = "application/pdf"
                 metadata = {
-                    "parser": "pymupdf",
-                    "page_count": text.count("[Page "),
+                    "parser": "pymupdf_structured",
+                    "structure_version": "pdf-layout-v1",
+                    "structure_source": extraction.structure_source,
+                    "page_count": extraction.page_count,
+                    "body_font_size": extraction.body_font_size,
+                    "heading_count": len(extraction.headings),
+                    "toc_heading_count": extraction.toc_heading_count,
+                    "outline": [
+                        {
+                            "level": heading.level,
+                            "title": heading.title,
+                            "page": heading.page_number,
+                        }
+                        for heading in extraction.headings[:100]
+                    ],
                     "byte_count": len(content),
                 }
             else:
                 html = response.text
                 extracted_metadata = trafilatura.extract_metadata(html)
-                text = (
-                    trafilatura.extract(
-                        html,
-                        output_format="txt",
-                        include_comments=False,
-                        include_tables=True,
-                        favor_precision=True,
-                    )
-                    or ""
-                )
-                parser = "trafilatura"
-                if len(text.strip()) < 200:
-                    text = re.sub(r"<[^>]+>", " ", html)
-                    text = re.sub(r"\s+", " ", text)
-                    parser = "html_text_fallback"
                 title = _clean_title(_html_title(html, title_hint or final_url), final_url)
+                extraction = extract_html_structure(html, title=title)
+                text = extraction.text
                 content_type = content_type or "text/html"
                 metadata = {
-                    "parser": parser,
+                    "parser": extraction.parser,
+                    "structure_version": "html-dom-v1",
+                    "structure_source": extraction.structure_source,
+                    "heading_count": len(extraction.headings),
+                    "source_heading_count": extraction.source_heading_count,
+                    "outline": [
+                        {"level": heading.level, "title": heading.title}
+                        for heading in extraction.headings[:100]
+                    ],
                     "byte_count": len(content),
                     "response_status": response.status_code,
                     **(

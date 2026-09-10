@@ -48,6 +48,7 @@ class OnDemandAuditService:
             rerank_candidates=settings.rerank_candidates,
             enabled=settings.hybrid_retrieval_enabled,
             model_cache_dir=str(settings.embedding_cache_dir),
+            embedding_store=repository,
         )
 
     async def audit(

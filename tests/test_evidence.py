@@ -3,6 +3,7 @@ from evidence_research_agent.evidence import (
     chunk_text,
     contains_indirect_prompt_injection,
     rank_chunks,
+    render_chunk_for_retrieval,
     safe_tool_excerpt,
 )
 
@@ -49,6 +50,23 @@ def test_title_field_can_boost_a_matching_primary_signal() -> None:
     )
 
     assert ranked[0][0] == 1
+
+
+def test_heading_path_is_available_as_a_retrieval_signal() -> None:
+    documents = [
+        render_chunk_for_retrieval(
+            "The implementation details and operating constraints are described here.",
+            ("Architecture", "Worker Recovery"),
+        ),
+        render_chunk_for_retrieval(
+            "The implementation details and operating constraints are described here.",
+            ("Architecture", "Report Formatting"),
+        ),
+    ]
+
+    ranked = rank_chunks("worker recovery", documents, limit=1)
+
+    assert ranked[0][0] == 0
 
 
 def test_chunk_text_keeps_substantive_chunks() -> None:

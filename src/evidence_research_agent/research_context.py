@@ -4,11 +4,12 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from .config import Settings
-from .evidence import rank_chunks
+from .evidence import chunk_document, rank_chunks, render_chunk_for_retrieval
 from .repository import (
     DocumentChunkView,
     EvidenceView,
     ResearchRepository,
+    SourceDocumentView,
 )
 from .retrieval import HybridRetriever
 from .schemas import (
@@ -18,6 +19,8 @@ from .schemas import (
     SearchQuery,
 )
 from .source_quality import assess_source_quality
+
+WRITING_PARENT_TOKEN_LIMIT = 1000
 
 
 @dataclass(frozen=True)
@@ -32,6 +35,62 @@ class ResearchBudget:
     complexity: str = "standard"
     section_writing: bool = False
     freshness_sensitive: bool = False
+
+
+def _legacy_document_chunk_views(document: SourceDocumentView) -> list[DocumentChunkView]:
+    """Read-compatible fallback for snapshots created before DocumentChunk persistence."""
+    generated = chunk_document(document.text)
+    ids_by_ordinal = {
+        chunk.ordinal: uuid.uuid5(
+            document.snapshot_id,
+            f"{chunk.strategy_version}:{chunk.ordinal}",
+        )
+        for chunk in generated
+    }
+    passages_by_parent: dict[int, list] = defaultdict(list)
+    for chunk in generated:
+        if chunk.chunk_type == "passage" and chunk.parent_ordinal is not None:
+            passages_by_parent[chunk.parent_ordinal].append(chunk)
+    neighbors: dict[int, tuple[uuid.UUID | None, uuid.UUID | None]] = {}
+    for passages in passages_by_parent.values():
+        ordered = sorted(passages, key=lambda item: item.sibling_index)
+        for index, chunk in enumerate(ordered):
+            neighbors[chunk.ordinal] = (
+                ids_by_ordinal[ordered[index - 1].ordinal] if index > 0 else None,
+                ids_by_ordinal[ordered[index + 1].ordinal]
+                if index + 1 < len(ordered)
+                else None,
+            )
+    return [
+        DocumentChunkView(
+            chunk_id=ids_by_ordinal[chunk.ordinal],
+            snapshot_id=document.snapshot_id,
+            source_id=document.source_id,
+            title=document.title,
+            url=document.url,
+            fetched_at=document.fetched_at,
+            ordinal=chunk.ordinal,
+            strategy_version=chunk.strategy_version,
+            chunk_type=chunk.chunk_type,
+            parent_chunk_id=(
+                ids_by_ordinal.get(chunk.parent_ordinal)
+                if chunk.parent_ordinal is not None
+                else None
+            ),
+            previous_chunk_id=neighbors.get(chunk.ordinal, (None, None))[0],
+            next_chunk_id=neighbors.get(chunk.ordinal, (None, None))[1],
+            sibling_index=chunk.sibling_index,
+            passage_index=chunk.passage_index,
+            heading_path=chunk.heading_path,
+            char_start=chunk.char_start,
+            char_end=chunk.char_end,
+            token_estimate=chunk.token_estimate,
+            content_hash=chunk.content_hash,
+            content=chunk.content,
+            content_type=document.content_type,
+        )
+        for chunk in generated
+    ]
 
 
 def infer_research_budget(
@@ -312,6 +371,18 @@ async def assemble_research_evidence(
         if hasattr(repository, "list_document_chunks")
         else []
     )
+    stored_source_ids = {chunk.source_id for chunk in stored_chunks}
+    missing_source_ids = selected_source_ids - stored_source_ids
+    if missing_source_ids:
+        legacy_documents = await repository.list_source_documents(
+            conversation_id,
+            source_ids=missing_source_ids,
+        )
+        stored_chunks.extend(
+            chunk
+            for document in legacy_documents
+            for chunk in _legacy_document_chunk_views(document)
+        )
     if not stored_chunks:
         return anchors[: budget.writing_chunk_limit]
 
@@ -326,7 +397,15 @@ async def assemble_research_evidence(
         anchor_chunk_ids = {item.chunk_id for item in anchors_for_source if item.chunk_id}
         anchor_ordinals = {item.ordinal for item in anchors_for_source}
         lexical = max(
-            (rank_chunks(signal, [chunk.content], 1)[0][2] for signal in signals),
+            (
+                rank_chunks(
+                    signal,
+                    [chunk.content],
+                    1,
+                    titles=[" / ".join(chunk.heading_path)],
+                )[0][2]
+                for signal in signals
+            ),
             default=0.0,
         )
         proximity = (
@@ -350,7 +429,10 @@ async def assemble_research_evidence(
         combined_signal = "\n".join(signals)
         hybrid = await retriever.rank(
             combined_signal,
-            [candidate[1].content for candidate in candidates],
+            [
+                render_chunk_for_retrieval(candidate[1].content, candidate[1].heading_path)
+                for candidate in candidates
+            ],
             min(len(candidates), max(budget.writing_chunk_limit * 2, 24)),
         )
         hybrid_scores = {item.ordinal: item.score for item in hybrid.items}
@@ -364,12 +446,19 @@ async def assemble_research_evidence(
 
     selected: dict[uuid.UUID, tuple[float, DocumentChunkView]] = {}
     per_source: defaultdict[uuid.UUID, int] = defaultdict(int)
+    per_source_limit = budget.chunks_per_source
+    if len(by_source) == 1:
+        question_count = max(1, len(plan.research_questions))
+        per_source_limit = min(
+            budget.writing_chunk_limit,
+            max(per_source_limit, question_count * 2),
+        )
 
     def add(candidate: tuple[float, DocumentChunkView]) -> None:
         _score, chunk = candidate
         if (
             chunk.chunk_id in selected
-            or per_source[chunk.source_id] >= budget.chunks_per_source
+            or per_source[chunk.source_id] >= per_source_limit
         ):
             return
         if len(selected) >= budget.writing_chunk_limit:
@@ -378,6 +467,7 @@ async def assemble_research_evidence(
         per_source[chunk.source_id] += 1
 
     candidate_by_id = {candidate[1].chunk_id: candidate for candidate in candidates}
+    ranked_by_question: list[list[tuple[float, DocumentChunkView]]] = []
     for question_number, question in enumerate(plan.research_questions, start=1):
         mapped_queries = [
             item.query for item in plan.queries if question_number in item.question_numbers
@@ -386,7 +476,10 @@ async def assemble_research_evidence(
         if retriever is not None:
             question_result = await retriever.rank(
                 "\n".join(question_signals),
-                [item[1].content for item in candidates],
+                [
+                    render_chunk_for_retrieval(item[1].content, item[1].heading_path)
+                    for item in candidates
+                ],
                 min(4, len(candidates)),
             )
             question_ranked = [candidates[item.ordinal] for item in question_result.items]
@@ -399,17 +492,44 @@ async def assemble_research_evidence(
                 ),
                 reverse=True,
             )
-        for candidate in question_ranked[:2]:
+        ranked_by_question.append(question_ranked[:2])
+
+    # Give every research question its best available context before adding a second
+    # result or neighboring passages. This prevents early questions from exhausting a
+    # single source's allowance when one long document covers several requested facets.
+    for rank_position in range(2):
+        for question_ranked in ranked_by_question:
+            if rank_position >= len(question_ranked):
+                continue
+            candidate = question_ranked[rank_position]
             score, chunk = candidate
             parent = chunks_by_id.get(chunk.parent_chunk_id) if chunk.parent_chunk_id else None
-            if parent is not None and parent.token_estimate <= 700:
+            if (
+                parent is not None
+                and parent.heading_path
+                and parent.token_estimate <= WRITING_PARENT_TOKEN_LIMIT
+            ):
                 add((score + 0.1, parent))
             else:
                 add(candidate)
-                for neighbor_id in (chunk.previous_chunk_id, chunk.next_chunk_id):
-                    neighbor = candidate_by_id.get(neighbor_id)
-                    if neighbor is not None:
-                        add(neighbor)
+
+    # Oversized parents stay as passages; add a small local window only after question
+    # coverage has been allocated so the writer still sees the surrounding argument.
+    for question_ranked in ranked_by_question:
+        if not question_ranked:
+            continue
+        score, chunk = question_ranked[0]
+        parent = chunks_by_id.get(chunk.parent_chunk_id) if chunk.parent_chunk_id else None
+        if (
+            parent is not None
+            and parent.heading_path
+            and parent.token_estimate <= WRITING_PARENT_TOKEN_LIMIT
+        ):
+            continue
+        for neighbor_id in (chunk.previous_chunk_id, chunk.next_chunk_id):
+            neighbor = candidate_by_id.get(neighbor_id)
+            if neighbor is not None:
+                add((score, neighbor[1]))
 
     for candidate in sorted(candidates, key=lambda item: item[0], reverse=True):
         add(candidate)

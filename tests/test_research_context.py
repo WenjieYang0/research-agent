@@ -2,8 +2,10 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import uuid4
 
-from evidence_research_agent.repository import EvidenceView
+from evidence_research_agent.repository import EvidenceView, SourceDocumentView
 from evidence_research_agent.research_context import (
+    ResearchBudget,
+    assemble_research_evidence,
     build_evidence_coverage_matrix,
     infer_research_budget,
 )
@@ -52,7 +54,7 @@ def test_explicit_short_report_is_not_promoted_to_deep_budget_by_outline_breadth
         title="浏览器 Agent",
         research_questions=[f"问题{i}" for i in range(1, 6)],
         queries=[
-            {"query": "browser agent reliability", "purpose": "find reliability evidence"},
+            {"query": "browser agent benchmark", "purpose": "find benchmarks"},
             {"query": "浏览器 Agent 技术路线", "purpose": "查找技术路线"},
         ],
         writing={"length": "700字", "structure": [f"章节{i}" for i in range(1, 6)]},
@@ -104,6 +106,126 @@ def test_incremental_research_uses_bounded_fast_budget() -> None:
     assert budget.max_iterations == 1
     assert budget.max_total_queries == 3
     assert budget.writing_chunk_limit == 16
+
+
+class DocumentRepository:
+    def __init__(self, document: SourceDocumentView) -> None:
+        self.document = document
+
+    async def list_source_documents(self, *_args, **_kwargs):
+        return [self.document]
+
+
+async def test_context_assembly_expands_beyond_saved_anchor_chunk() -> None:
+    source_id = uuid4()
+    paragraphs = [
+        "背景段落说明长期任务中的上下文问题。" * 60,
+        "核心证据讨论记忆检索和遗忘机制。" * 60,
+        "相邻段落解释实验条件、限制与适用范围。" * 60,
+    ]
+    document = SourceDocumentView(
+        source_id=source_id,
+        snapshot_id=uuid4(),
+        title="Agent memory study",
+        url="https://example.com/study",
+        fetched_at=datetime.now(UTC),
+        text="\n\n".join(paragraphs),
+        content_type="text/html",
+        content_hash="hash",
+    )
+    anchor = EvidenceView(
+        evidence_id=uuid4(),
+        source_id=source_id,
+        title=document.title,
+        url=document.url,
+        fetched_at=document.fetched_at,
+        content=paragraphs[1],
+        relevance_score=1.0,
+        query="agent memory forgetting",
+        ordinal=1,
+    )
+    plan = ResearchPlan(
+        title="Agent memory",
+        research_questions=["遗忘机制有什么限制？"],
+        queries=[
+            {"query": "agent memory forgetting", "purpose": "find evidence"},
+            {"query": "智能体遗忘机制", "purpose": "查找证据"},
+        ],
+    )
+    budget = ResearchBudget(2, 8, 4, 8, 20, 3, 3)
+
+    assembled = await assemble_research_evidence(
+        DocumentRepository(document), uuid4(), "调研遗忘机制", plan, [anchor], budget
+    )
+
+    assert len(assembled) == 3
+    assert {item.ordinal for item in assembled} == {0, 1, 2}
+    assert all(item.chunk_id is not None for item in assembled)
+    assert any("适用范围" in item.content for item in assembled)
+
+
+async def test_context_assembly_covers_each_question_in_one_structured_source() -> None:
+    source_id = uuid4()
+    sections = {
+        "Alpha": "Alpha cancellation behavior propagates the alpha failure to sibling work. " * 3,
+        "Beta": "Beta exception behavior preserves the beta error for the parent task. " * 3,
+        "Gamma": "Gamma concurrency behavior lets independent gamma work continue safely. " * 3,
+        "Delta": "Delta selection guidance explains when the delta strategy should be used. " * 3,
+    }
+    text = "# Concurrency Guide\n\n" + "\n\n".join(
+        f"## {heading}\n\n{content}" for heading, content in sections.items()
+    )
+    document = SourceDocumentView(
+        source_id=source_id,
+        snapshot_id=uuid4(),
+        title="Concurrency Guide",
+        url="https://example.com/concurrency",
+        fetched_at=datetime.now(UTC),
+        text=text,
+        content_type="text/markdown",
+        content_hash="structured-hash",
+    )
+    anchor = EvidenceView(
+        evidence_id=uuid4(),
+        source_id=source_id,
+        title=document.title,
+        url=document.url,
+        fetched_at=document.fetched_at,
+        content=sections["Alpha"],
+        relevance_score=1.0,
+        query="alpha cancellation",
+        ordinal=0,
+    )
+    plan = ResearchPlan(
+        title="Concurrency comparison",
+        research_questions=[
+            "What is alpha cancellation behavior?",
+            "What is beta exception behavior?",
+            "What is gamma concurrency behavior?",
+            "When should the delta strategy be selected?",
+        ],
+        queries=[
+            {
+                "query": f"{name.lower()} behavior",
+                "purpose": f"Find {name.lower()} evidence",
+                "question_numbers": [index],
+            }
+            for index, name in enumerate(sections, start=1)
+        ],
+    )
+    budget = ResearchBudget(1, 4, 1, 1, 8, 8, 2)
+
+    assembled = await assemble_research_evidence(
+        DocumentRepository(document),
+        uuid4(),
+        "Compare alpha beta gamma and delta behavior",
+        plan,
+        [anchor],
+        budget,
+    )
+
+    selected_headings = {item.heading_path[-1] for item in assembled if item.heading_path}
+    assert set(sections).issubset(selected_headings)
 
 
 async def test_coverage_matrix_distinguishes_sufficient_and_weak_questions() -> None:

@@ -3,6 +3,7 @@
 __pycache__/
 .pytest_cache/
 .ruff_cache/
+.idea/
 .model_cache/
 artifacts/
 *.py[cod]

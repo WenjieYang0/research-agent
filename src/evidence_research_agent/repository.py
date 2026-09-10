@@ -16,6 +16,7 @@ from .models import (
     ConversationMemorySnapshot,
     ConversationMessage,
     DocumentChunk,
+    DocumentEmbedding,
     Evidence,
     ReportExport,
     ReportSpan,
@@ -321,6 +322,56 @@ async def _link_unassigned_evidence_to_chunks(
 class ResearchRepository:
     def __init__(self, factory: async_sessionmaker[AsyncSession]) -> None:
         self._factory = factory
+
+    async def load_document_embeddings(
+        self,
+        text_hashes: list[str],
+        *,
+        model_name: str,
+        input_version: str,
+    ) -> dict[str, list[float]]:
+        if not text_hashes:
+            return {}
+        statement = select(DocumentEmbedding).where(
+            DocumentEmbedding.text_hash.in_(set(text_hashes)),
+            DocumentEmbedding.model_name == model_name,
+            DocumentEmbedding.input_version == input_version,
+        )
+        async with self._factory() as session:
+            rows = (await session.scalars(statement)).all()
+        return {
+            row.text_hash: [float(value) for value in row.embedding]
+            for row in rows
+            if len(row.embedding) == row.dimensions
+        }
+
+    async def save_document_embeddings(
+        self,
+        embeddings: dict[str, list[float]],
+        *,
+        model_name: str,
+        input_version: str,
+    ) -> None:
+        rows = [
+            {
+                "id": uuid.uuid4(),
+                "text_hash": text_hash,
+                "model_name": model_name,
+                "input_version": input_version,
+                "dimensions": len(vector),
+                "embedding": vector,
+                "created_at": datetime.now(UTC),
+            }
+            for text_hash, vector in embeddings.items()
+            if vector
+        ]
+        if not rows:
+            return
+        statement = pg_insert(DocumentEmbedding).values(rows).on_conflict_do_nothing(
+            index_elements=["text_hash", "model_name", "input_version"]
+        )
+        async with self._factory() as session, session.begin():
+            await session.execute(statement)
 
     async def create_conversation_and_run(
         self,

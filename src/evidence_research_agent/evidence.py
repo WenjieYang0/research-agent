@@ -124,12 +124,18 @@ def chunk_document(text: str, target_chars: int = 1200) -> list[DocumentChunkDat
 
 
 def chunk_text(text: str, target_chars: int = 1200) -> list[str]:
-    """Return passage content from the versioned hierarchical chunker."""
+    """Backward-compatible passage view over the versioned hierarchical chunker."""
     return [
         chunk.content
         for chunk in chunk_document(text, target_chars)
         if chunk.chunk_type == "passage"
     ]
+
+
+def render_chunk_for_retrieval(content: str, heading_path: tuple[str, ...]) -> str:
+    """Add structural context to retrieval without changing the persisted passage text."""
+    headings = " > ".join(item.strip() for item in heading_path if item.strip())
+    return f"{headings}\n\n{content}" if headings else content
 
 
 def _document_units(text: str, target_chars: int) -> list[_TextUnit]:
